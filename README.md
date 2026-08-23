@@ -9,6 +9,9 @@ binds it and it is invisible as a webcam on a stock system.
 * **Hardware baseline:** `v4l2-compliance` 57/57, 0 failures, 0 warnings
 * **Developed and tested on:** Fedora 43, kernel 7.1.7
 
+For Linux mainline submission status, reproduced checks, and the remaining
+hardware gate, see [UPSTREAM.md](UPSTREAM.md).
+
 ---
 
 ## Is this my camera?
@@ -94,9 +97,10 @@ suffice — all variants are packed YUYV, so the framing logic is unchanged.
 | Interface 0 | class `0xFF`, subclass `0xF0`, string **"iAP Interface"** |
 | Interface 1 | class `0xFF`, subclass `0xF0`, string **"com.linkback.protocol"** |
 
-Both interfaces are vendor-specific. The device is built as an **Apple MFi
-accessory**: interface 0 is the iAP (iPod Accessory Protocol) channel, and
-interface 1 carries the External Accessory protocol `com.linkback.protocol`.
+Both interfaces are vendor-specific and use interface protocol `1`. The device
+is built as an **Apple MFi accessory**: interface 0 is the iAP (iPod Accessory
+Protocol) channel, and interface 1 carries the External Accessory protocol
+`com.linkback.protocol`.
 
 `wTotalLength` is `0x57` (87 bytes) — *exactly* the standard descriptors with
 nothing left over, so the device carries **no UVC class descriptors at all**.
@@ -189,9 +193,13 @@ at 27 fps.
 
 Requires `kernel-devel` matching your running kernel, plus `gcc` and `make`.
 
-**Minimum kernel: 6.8.** The driver uses `vb2_queue.min_queued_buffers`, which
-was renamed from `min_buffers_needed` in 6.8. On older kernels the build fails;
-substituting the old field name is the only change needed.
+**Minimum kernel: 6.12.** The driver relies on videobuf2 automatically releasing
+and reacquiring `q->lock` around blocking waits. This behavior was added in
+Linux 6.12; older kernels require explicit `wait_prepare`/`wait_finish`
+callbacks.
+
+DKMS 3.x uses `BUILD_EXCLUSIVE_KERNEL_MIN` to skip automatic builds on older
+kernels cleanly.
 
 ### Quick build (does not survive a kernel update)
 

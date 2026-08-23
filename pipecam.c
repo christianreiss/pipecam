@@ -3,6 +3,8 @@
  * pipecam - V4L2 driver for the "Look Kellyop lem01camera" USB pipe/endoscope
  *           camera (USB ID 3456:4321).
  *
+ * Copyright (C) 2026 Christian Reiss
+ *
  * The device is NOT a UVC device: both of its interfaces are vendor-specific
  * (bInterfaceClass 0xFF / bInterfaceSubClass 0xF0) and it carries no UVC class
  * descriptors at all, so uvcvideo cannot bind it.  Interface 0 is an Apple MFi
@@ -11,10 +13,11 @@
  *
  * Wire format (established by capture and analysis of the live device):
  *
- *   - Interface 1 altsetting 1 exposes bulk IN endpoint 0x82.  Selecting that
- *     altsetting starts the stream; selecting altsetting 0 (which has no IN
- *     endpoint) stops it.  There is no vendor "start" command - the device
- *     streams unprompted as soon as the altsetting is selected.
+ *   - Interface 1 uses protocol 1.  Altsetting 1 exposes bulk IN endpoint
+ *     0x82.  Selecting that altsetting starts the stream; selecting altsetting
+ *     0 (which has no IN endpoint) stops it.  There is no vendor "start"
+ *     command - the device streams unprompted as soon as the altsetting is
+ *     selected.
  *
  *   - The stream consists of logical packets aligned at 512-byte offsets
  *     within each bulk transfer.  Every packet carries its own UVC-style
@@ -107,7 +110,8 @@ struct pipecam {
 	struct vb2_queue	queue;
 
 	struct mutex		lock;	/* serialises ioctls / vb2 queue ops */
-	spinlock_t		qlock;	/* queue, assembly and URB error state */
+	/* Protects the queue, frame assembly, and URB error state. */
+	spinlock_t		qlock;
 
 	struct usb_device	*udev;
 	struct usb_interface	*intf;
@@ -161,8 +165,8 @@ static void pipecam_frame_end(struct pipecam *dev)
 	dev->frame_synced = true;
 
 	/* The first boundary after streamon may end a frame that began before
-	 * every URB was submitted.  Use it for synchronization, but do not report
-	 * that unavoidable partial frame as a userspace-visible drop.
+	 * every URB was submitted.  Use it for synchronization, but do not
+	 * report that unavoidable partial frame as a userspace-visible drop.
 	 */
 	if (!synced && (bad || !buf || bytes != PIPECAM_IMGSIZE ||
 			dev->cur_off != PIPECAM_IMGSIZE)) {
@@ -268,7 +272,7 @@ static void pipecam_process(struct pipecam *dev, const u8 *data, int len)
 		hlen = pkt[0];
 		info = pkt[1];
 
-		/* Ignore malformed packets rather than resynchronising blindly. */
+		/* Ignore malformed packets; do not resynchronise blindly. */
 		if (hlen < PIPECAM_HDR_MIN || hlen > clen) {
 			dev->frame_bad = true;
 			continue;
@@ -283,8 +287,8 @@ static void pipecam_process(struct pipecam *dev, const u8 *data, int len)
 		dev->cur_fid = fid;
 		dev->fid_valid = true;
 
-		/* UVC-style bit 6 marks the current payload as erroneous.  Do not
-		 * allow an exact byte count to turn such a frame into valid output.
+		/* UVC-style bit 6 marks the current payload as erroneous.  Do
+		 * not let an exact byte count make such a frame valid output.
 		 */
 		if (info & BIT(6))
 			dev->frame_bad = true;
@@ -346,8 +350,8 @@ static void pipecam_urb_complete(struct urb *urb)
 		first = false;
 		notify = false;
 		if (active) {
-			/* Error completions may still contain partial data.  Discard it
-			 * and poison the logical frame independently of buffer ownership.
+			/* Discard any partial data from error completions and
+			 * poison the frame regardless of buffer ownership.
 			 */
 			dev->frame_bad = true;
 			if (urb->status == -EPIPE ||
@@ -568,10 +572,10 @@ static int pipecam_start_streaming(struct vb2_queue *q, unsigned int count)
 	 * the documented streamoff/streamon recovery path deterministic.
 	 */
 	ret = usb_clear_halt(dev->udev, pipe);
-	if (ret < 0) {
-		dev_err(&dev->intf->dev, "clear_halt failed: %d\n", ret);
-		goto err_alt;
-	}
+	if (ret < 0)
+		dev_warn(&dev->intf->dev,
+			 "clear_halt failed: %d; continuing after SET_INTERFACE reset\n",
+			 ret);
 
 	for (i = 0; i < PIPECAM_NURBS; i++) {
 		ret = usb_submit_urb(dev->urb[i], GFP_KERNEL);
@@ -607,7 +611,6 @@ err_urbs:
 	spin_unlock_irqrestore(&dev->qlock, flags);
 	while (submitted--)
 		usb_kill_urb(dev->urb[submitted]);
-err_alt:
 	pipecam_set_idle(dev);
 err:
 	spin_lock_irqsave(&dev->qlock, flags);
@@ -649,10 +652,6 @@ static const struct vb2_ops pipecam_vb2_ops = {
 	.buf_queue		= pipecam_buf_queue,
 	.start_streaming	= pipecam_start_streaming,
 	.stop_streaming		= pipecam_stop_streaming,
-#ifdef PIPECAM_HAVE_VB2_WAIT_OPS
-	.wait_prepare		= vb2_ops_wait_prepare,
-	.wait_finish		= vb2_ops_wait_finish,
-#endif
 };
 
 /* ------------------------------------------------------------------ */
@@ -795,6 +794,10 @@ static void pipecam_release(struct v4l2_device *v4l2_dev)
 {
 	struct pipecam *dev = container_of(v4l2_dev, struct pipecam, v4l2_dev);
 
+	/* Keep free_urbs() safe if a future teardown path reaches release
+	 * without first going through stop_streaming() or disconnect().
+	 */
+	pipecam_kill_urbs(dev);
 	pipecam_free_urbs(dev);
 	v4l2_device_unregister(&dev->v4l2_dev);
 	usb_put_intf(dev->intf);
@@ -831,18 +834,20 @@ static int pipecam_validate_interface(struct usb_interface *intf)
 		if (usb_endpoint_dir_in(&idle->endpoint[i].desc))
 			return -ENODEV;
 
-	/* Match the protocol's exact endpoint rather than assuming that the first
-	 * bulk-IN endpoint belongs to the video stream.
+	/* Match the exact endpoint instead of assuming that the first bulk-IN
+	 * endpoint belongs to the video stream.
 	 */
 	for (i = 0; i < stream->desc.bNumEndpoints; i++)
-		if (stream->endpoint[i].desc.bEndpointAddress == PIPECAM_EP_IN) {
+		if (stream->endpoint[i].desc.bEndpointAddress ==
+		    PIPECAM_EP_IN) {
 			ep = &stream->endpoint[i].desc;
 			break;
 		}
 
-	if (!ep || !usb_endpoint_is_bulk_in(ep) ||
-	    usb_endpoint_maxp(ep) != PIPECAM_USB_PKT)
+	if (!ep || !usb_endpoint_is_bulk_in(ep))
 		return -ENODEV;
+	if (usb_endpoint_maxp(ep) != PIPECAM_USB_PKT)
+		return -EMSGSIZE;
 
 	return 0;
 }
@@ -857,7 +862,11 @@ static int pipecam_probe(struct usb_interface *intf,
 
 	ret = pipecam_validate_interface(intf);
 	if (ret) {
-		dev_err(&intf->dev, "unsupported interface layout\n");
+		if (ret == -EMSGSIZE)
+			dev_err(&intf->dev,
+				"unsupported endpoint packet size; expected 512-byte high-speed bulk endpoint\n");
+		else
+			dev_err(&intf->dev, "unsupported interface layout\n");
 		return ret;
 	}
 
@@ -892,7 +901,8 @@ static int pipecam_probe(struct usb_interface *intf,
 
 	q = &dev->queue;
 	q->type			= V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	q->io_modes		= VB2_MMAP | VB2_USERPTR | VB2_DMABUF | VB2_READ;
+	q->io_modes		= VB2_MMAP | VB2_USERPTR | VB2_DMABUF |
+				  VB2_READ;
 	q->dev			= &intf->dev;
 	q->drv_priv		= dev;
 	q->buf_struct_size	= sizeof(struct pipecam_buf);
@@ -907,9 +917,9 @@ static int pipecam_probe(struct usb_interface *intf,
 		goto err_v4l2;
 	}
 
-	/* Keep the transfer pool for the device lifetime.  STREAMOFF only kills
-	 * submissions, so repeated capture cycles cannot fail because memory has
-	 * become too fragmented to rebuild this high-order allocation pool.
+	/* Keep the transfer pool for the device lifetime.  STREAMOFF only
+	 * kills submissions, so repeated capture cycles cannot fail because
+	 * memory became too fragmented to rebuild this allocation pool.
 	 */
 	ret = pipecam_alloc_urbs(dev);
 	if (ret) {
@@ -1057,7 +1067,8 @@ static void pipecam_disconnect(struct usb_interface *intf)
  * is deliberately left unclaimed.
  */
 static const struct usb_device_id pipecam_table[] = {
-	{ USB_DEVICE_INTERFACE_NUMBER(PIPECAM_VID, PIPECAM_PID, PIPECAM_IFNUM) },
+	{ USB_DEVICE_INTERFACE_NUMBER(PIPECAM_VID, PIPECAM_PID,
+				      PIPECAM_IFNUM) },
 	{ }
 };
 MODULE_DEVICE_TABLE(usb, pipecam_table);
