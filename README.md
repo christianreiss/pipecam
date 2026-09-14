@@ -7,7 +7,8 @@ binds it and it is invisible as a webcam on a stock system.
 * **Format:** 450×450, `YUYV` (YUV 4:2:2), full-range
 * **Frame rate:** ~20–27 fps, sensor-controlled (see [Frame rate](#frame-rate))
 * **Hardware baseline:** `v4l2-compliance` 57/57, 0 failures, 0 warnings
-* **Developed and tested on:** Fedora 43, kernel 7.1.7
+* **Developed and tested on:** Fedora 43, kernel 7.1.7; the current revision is
+  build-verified on 7.1.13 and on the media-tree `next` branch (7.3.0-rc1)
 
 For Linux mainline submission status, reproduced checks, and the remaining
 hardware gate, see [UPSTREAM.md](UPSTREAM.md).
@@ -193,18 +194,26 @@ at 27 fps.
 
 Requires `kernel-devel` matching your running kernel, plus `gcc` and `make`.
 
-**Minimum kernel: 6.12.** The driver relies on videobuf2 automatically releasing
-and reacquiring `q->lock` around blocking waits. This behavior was added in
-Linux 6.12; older kernels require explicit `wait_prepare`/`wait_finish`
-callbacks.
+**Minimum kernel: 6.13.** The driver sets no `wait_prepare`/`wait_finish`
+callbacks and relies on videobuf2 releasing and reacquiring `q->lock` around
+blocking waits, which the core does since Linux 6.13. The code compiles on
+6.8 to 6.12, but a blocking `DQBUF` or `read()` would hold the queue lock there
+and stall `STREAMOFF`, `close()` and unplug, so those kernels are not supported.
 
-DKMS 3.x uses `BUILD_EXCLUSIVE_KERNEL_MIN` to skip automatic builds on older
-kernels cleanly.
+`pipecam.c` is byte-identical to the upstream submission and is written against
+the current mainline API. `pipecam-compat.h`, force-included by the out-of-tree
+`Makefile`, supplies the newer helpers on older kernels (currently only
+`kzalloc_obj()`, which arrived in Linux 7.0).
+
+DKMS 3.0.11 and later honour `BUILD_EXCLUSIVE_KERNEL_MIN` and skip automatic
+builds on older kernels cleanly; earlier DKMS releases ignore it and attempt
+the build.
 
 ### Quick build (does not survive a kernel update)
 
 ```sh
 make
+sudo modprobe videobuf2-vmalloc    # pulls in videodev and videobuf2-v4l2
 sudo insmod ./pipecam.ko
 ```
 
@@ -213,7 +222,7 @@ sudo insmod ./pipecam.ko
 ```sh
 sudo dnf install -y dkms kernel-devel     # or: apt install dkms linux-headers-$(uname -r)
 sudo mkdir -p /usr/src/pipecam-1.0
-sudo cp pipecam.c Makefile dkms.conf /usr/src/pipecam-1.0/
+sudo cp pipecam.c pipecam-compat.h Makefile dkms.conf /usr/src/pipecam-1.0/
 sudo dkms add     -m pipecam -v 1.0
 sudo dkms build   -m pipecam -v 1.0
 sudo dkms install -m pipecam -v 1.0
@@ -310,16 +319,22 @@ Blocking `read()` and `DQBUF` calls release the queue mutex while they sleep, so
 disconnect, suspend, and reset can always wake them with an error. During a USB
 reset the same mutex remains held from `pre_reset` through `post_reset`, which
 prevents userspace from starting new URBs inside usbcore's reset window.
-Targets that expose VB2's legacy wait callbacks use them; newer or backported
-VB2 cores perform the same unlock/relock directly from the configured queue
-lock.
+
+The suspend, resume and reset-resume callbacks make no USB request at all. If
+capture was active, the interface therefore still sits on the streaming
+altsetting after the resume, with no transfers queued, until the `STREAMOFF`
+that userspace has to issue anyway selects the idle altsetting again. After a
+USB reset, `post_reset` selects the idle altsetting itself.
 
 ## Verification performed
 
-The hardware results below are the established baseline from before the current
-interval-UAPI, suspend/reset, and startup-race hardening. They remain regression
-targets and must be rerun on the physical camera; the wire format did not
-change, while malformed-frame rejection became stricter.
+The hardware results below are the established baseline from before the
+interval-UAPI, suspend/reset and startup-race hardening and before the
+2026-09-14 restructuring of the frame assembler, the PM callbacks and the
+coding style. They remain regression targets and must be rerun on the physical
+camera; the wire format did not change, while malformed-frame rejection became
+stricter and a buffer that becomes available in the middle of a frame now waits
+for the next frame instead of receiving a torn one.
 
 | Test | Result |
 |---|---|
