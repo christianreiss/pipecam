@@ -19,21 +19,27 @@ application's configuration data; no vendor driver source was used.
 The vendor ID is not USB-IF assigned, so the driver validates the full
 interface layout before binding.
 
-An earlier revision of this driver was tested on a Ruycllo A8 unit with
-v4l2-compliance, MMAP, USERPTR, DMABUF and read() capture, repeated
-stream cycles, buffer starvation, system suspend and USB unbind and
-rebind.  The present revision is build-tested only; the same hardware
-tests will be repeated on this exact patch before it is sent.
+Tested on a Ruycllo A8 unit (3456:4321, high speed on xhci_hcd) with
+v4l2-compliance -s -f (58 passed, 0 failed) and with DMABUF import
+(59 passed, 0 failed); MMAP, USERPTR, DMABUF and read() capture; 30
+STREAMON/STREAMOFF cycles; buffer starvation, after which the sequence
+gap covers the missed frames and the next frame delivered is whole;
+concurrent access, where a second process gets EBUSY; system suspend
+and resume and a USB reset during active capture, both of which give
+DQBUF -EIO, keep the node, and recover on STREAMOFF/STREAMON; and
+unbind during capture with descriptors still open, followed by rebind.
+No kernel warning was produced by any of these.  Testing on debug
+kernels with lockdep, KASAN and fault injection is still outstanding.
 
-Assisted-by: LLM sparse smatch coccinelle
+Assisted-by: Claude:claude-opus-5 [sparse] [smatch] [coccinelle]
 ---
  MAINTAINERS                         |    6 +
  drivers/media/usb/Kconfig           |    1 +
  drivers/media/usb/Makefile          |    1 +
  drivers/media/usb/pipecam/Kconfig   |   13 +
  drivers/media/usb/pipecam/Makefile  |    2 +
- drivers/media/usb/pipecam/pipecam.c | 1199 +++++++++++++++++++++++++++
- 6 files changed, 1222 insertions(+)
+ drivers/media/usb/pipecam/pipecam.c | 1204 +++++++++++++++++++++++++++
+ 6 files changed, 1227 insertions(+)
  create mode 100644 drivers/media/usb/pipecam/Kconfig
  create mode 100644 drivers/media/usb/pipecam/Makefile
  create mode 100644 drivers/media/usb/pipecam/pipecam.c
@@ -108,10 +114,10 @@ index 000000000..b2b64eb21
 +obj-$(CONFIG_USB_PIPECAM) += pipecam.o
 diff --git a/drivers/media/usb/pipecam/pipecam.c b/drivers/media/usb/pipecam/pipecam.c
 new file mode 100644
-index 000000000..80ba2fd78
+index 000000000..a95c134a0
 --- /dev/null
 +++ b/drivers/media/usb/pipecam/pipecam.c
-@@ -0,0 +1,1199 @@
+@@ -0,0 +1,1204 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * pipecam - V4L2 driver for the Look Kellyop "lem01camera" USB pipe camera
@@ -136,20 +142,23 @@ index 000000000..80ba2fd78
 + *    payload header, whose flag bits are the UVC_STREAM_* values from
 + *    <linux/usb/video.h>:
 + *
-+ *        byte 0      bHeaderLength, 12 in practice
++ *        byte 0      bHeaderLength, always 12
 + *        byte 1      bmHeaderInfo: FID, EOF, PTS, SCR, ERR, EOH
 + *        byte 2..5   PTS
 + *        byte 6..11  SCR
 + *
-+ *    A full packet therefore carries 500 payload bytes; the last packet of a
-+ *    transfer is usually short.  The frame ID toggles between frames and EOF
-+ *    marks the final packet of a frame.  Stripping one header per transfer
-+ *    instead of one per packet yields a subtly sheared image.
++ *    The device ends almost every logical packet with a short USB packet, so
++ *    a transfer usually carries one packet and its payload varies widely;
++ *    the 500 bytes that fill a 512-byte packet are the exception.  The frame
++ *    ID toggles between frames and EOF marks the final packet of a frame.
++ *    Stripping one header per transfer instead of one per packet yields a
++ *    subtly sheared image.
 + *
-+ *  - A frame is always exactly 405000 payload bytes: 450x450 pixels, packed
++ *  - A complete frame is exactly 405000 payload bytes: 450x450 pixels, packed
 + *    YUYV 4:2:2, 900 bytes per line.  The geometry was recovered by
-+ *    autocorrelation of the payload stream and confirmed visually; the
-+ *    sensor emits full-range YCbCr.
++ *    autocorrelation of the payload stream and confirmed visually against a
++ *    colour target; the sensor emits full-range YCbCr, luma first.  A small
++ *    share of frames arrive short or flagged in error and are dropped.
 + *
 + *  - The frame rate, roughly 20 to 27 fps, follows the sensor's automatic
 + *    exposure and cannot be selected by the host, so no frame interval
@@ -217,11 +226,13 @@ index 000000000..80ba2fd78
 +
 +/*
 + * Transport: logical packets are aligned to the 512-byte high-speed bulk
-+ * packet size and a payload header shorter than two bytes cannot carry the
-+ * flags this driver depends on.
++ * packet size.  Every payload header the device emits is exactly 12 bytes:
++ * the length and flag bytes followed by the PTS and SCR fields.  Any other
++ * value is payload misread as a header, so it poisons the frame instead of
++ * being taken as a length to skip.
 + */
 +#define PIPECAM_PKT_SIZE	512
-+#define PIPECAM_HDR_MIN		2
++#define PIPECAM_HDR_LEN		12
 +
 +/*
 + * URB pool: each transfer spans PIPECAM_PKTS_PER_URB packets.  A short packet
@@ -459,14 +470,14 @@ index 000000000..80ba2fd78
 +		unsigned int plen = min(PIPECAM_PKT_SIZE, len - off);
 +		u8 hlen, info;
 +
-+		if (plen < PIPECAM_HDR_MIN) {
++		if (plen < PIPECAM_HDR_LEN) {
 +			dev->frame_bad = true;
 +			break;
 +		}
 +
 +		hlen = pkt[0];
 +		info = pkt[1];
-+		if (hlen < PIPECAM_HDR_MIN || hlen > plen) {
++		if (hlen != PIPECAM_HDR_LEN) {
 +			dev->frame_bad = true;
 +			continue;
 +		}

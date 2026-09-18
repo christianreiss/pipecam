@@ -4,16 +4,22 @@ This repository is prepared for submission to the Linux media subsystem as a
 standalone V4L2 USB driver. The generated one-patch series is in
 [`upstream/`](upstream/).
 
-Status as of 2026-09-14: the source and submission artifacts pass every
-hardware-independent gate listed below. Two things remain before the patch can
-be mailed, both of which only the human submitter can do:
+Status as of 2026-09-18: the source and submission artifacts pass every
+hardware-independent gate listed below, and the camera has now been attached
+and the revision re-tested on it — see
+[Hardware gate](#hardware-gate-results-2026-09-18). Two things remain before
+the patch can be mailed:
 
-1. the mandatory hardware re-test of this exact revision (see below), and
+1. the debug-kernel and linux-next runtime testing that this host cannot
+   perform (gates 8 and 9 below), and
 2. the `Signed-off-by` line. Per
    [`Documentation/process/coding-assistants.rst`](https://docs.kernel.org/process/coding-assistants.html)
    an AI assistant must never add one, so the generated patch deliberately
    carries none; `checkpatch.pl` reports exactly that one error. The commit
-   does carry the required `Assisted-by: LLM sparse smatch coccinelle` tag.
+   carries the required `Assisted-by:` tag in the
+   `AGENT_NAME:MODEL_VERSION [TOOL]` form that `checkpatch.pl` enforces:
+   `Assisted-by: Claude:claude-opus-5 [sparse] [smatch] [coccinelle]`.
+   Confirm the agent and model string before sending.
 
 ## Target and design
 
@@ -55,15 +61,19 @@ out-of-tree build adds only `pipecam-compat.h` (force-included by the
 
 ## Verified gates
 
-All checks below were run on 2026-09-14 against the revision in this
-repository. "In tree" means the patch applied to the media `next` commit above
+The checks below were run on 2026-09-14. `pipecam.c` changed on 2026-09-18
+(stricter payload-header validation, see
+[Hardware gate](#hardware-gate-results-2026-09-18)), so the rows marked
+**re-run 2026-09-18** were repeated against the current source; the in-tree
+rows still need repeating on the media tree before the patch is mailed, as
+step 1 of the submission procedure already requires. "In tree" means the patch applied to the media `next` commit above
 and built from `drivers/media/usb/pipecam/`; "out of tree" means the DKMS
 `Makefile` against the Fedora 43 `kernel-devel` headers.
 
 | Gate | Result |
 |---|---|
-| `checkpatch.pl --strict --max-line-length=80` on the patch, in tree | 0 warnings, 0 checks; 1 error: the intentionally absent `Signed-off-by` |
-| `checkpatch.pl --strict -f` on `pipecam.c` and `pipecam-compat.h`, out of tree | 0 errors, 0 warnings (CamelCase checks on USB descriptor fields only, suppressed in tree) |
+| `checkpatch.pl --strict --max-line-length=80` on the patch | **re-run 2026-09-18:** 0 warnings; 1 error: the intentionally absent `Signed-off-by`; 6 CamelCase checks on USB descriptor fields, suppressed in tree |
+| `checkpatch.pl --strict -f` on `pipecam.c` and `pipecam-compat.h`, out of tree | **re-run 2026-09-18:** 0 errors, 0 warnings, 6 CamelCase checks on USB descriptor fields |
 | `scripts/kernel-doc -none` | Clean; struct and enum kernel-doc parse |
 | `git diff --check` on the commit | Pass |
 | `git apply --check` on the pristine `next` commit | Pass |
@@ -78,10 +88,10 @@ and built from `drivers/media/usb/pipecam/`; "out of tree" means the DKMS
 | Out of tree, Sparse 0.6.5-rc1, `C=1 CF=-D__CHECK_ENDIAN__ W=1` | Pass |
 | Out of tree, Smatch (source build), `C=1 -p=kernel W=1` | Pass |
 | In tree, `make coccicheck MODE=report M=drivers/media/usb/pipecam` | No finding on `pipecam.c` |
-| Out of tree, GCC `W=1` | Pass |
-| Out of tree, GCC `KCFLAGS=-W W=1` | Pass |
-| `checkincludes.pl` | No duplicate includes |
-| `checkstack.pl x86_64` | No function reaches the reporting threshold |
+| Out of tree, GCC `W=1` | **re-run 2026-09-18:** Pass |
+| Out of tree, GCC `KCFLAGS=-W W=1` | **re-run 2026-09-18:** Pass |
+| `checkincludes.pl` | **re-run 2026-09-18:** No duplicate includes |
+| `checkstack.pl x86_64` | **re-run 2026-09-18:** No function reaches the reporting threshold |
 | Out of tree on Fedora 7.1.13 and 7.1.10 | Pass |
 | `pipecam-compat.h` with `kzalloc_obj` forcibly undefined (7.1.13) | Pass; the shim is exercised |
 | DKMS 3.4.3 `add`/`build`/`install`/`remove` in isolated trees, both kernels | Clean; `MAKE[0]` resolves `${kernel_source_dir}` |
@@ -93,41 +103,47 @@ Fedora's packaged Sparse 0.6.4 does not parse the current kernel tree
 (`__typeof_unqual__`), so Sparse and Smatch were built from their current
 source trees.
 
-Not run this time: KASAN, fault-injection and runtime lockdep validation, which
-all need the device attached.
+Not run: KASAN, fault-injection and runtime lockdep validation. The device is
+now attached, but the stock Fedora kernel on this host has `CONFIG_KASAN`,
+`CONFIG_FAULT_INJECTION`, `CONFIG_PROVE_LOCKING` and `CONFIG_DEBUG_ATOMIC_SLEEP`
+all unset, so these need a debug kernel rather than hardware.
 
-## Mandatory hardware gate before sending
+## Hardware gate results (2026-09-18)
 
-The camera was not attached during this audit, and the driver was restructured
-on 2026-09-14 (frame assembler, PM callbacks, coding style). The earlier
-hardware results in `README.md` therefore do not certify this revision. Do not
-mail the patch until the exact integrated media-tree build has passed all of
-the following on the supported `3456:4321` device:
+The camera was attached on 2026-09-18 and this revision was tested on it:
+Ruycllo A8, `3456:4321`, high speed on `xhci_hcd`, Fedora 43, kernel
+7.1.13-100.fc43.x86_64 (`SMP=y`, `PREEMPT_LAZY=y`), `v4l-utils` 1.32.0. The
+full measurements are tabulated in
+[`README.md`](README.md#verification-performed).
 
-1. Boot or load the integrated `pipecam.ko`, and verify probe and node creation
-   without new kernel warnings under lockdep/KASAN where practical.
-2. Run `v4l2-compliance -s -f -d /dev/videoN`.
-3. Exercise streaming with MMAP, USERPTR, DMABUF, and `read()` I/O.
-4. Repeatedly run STREAMON/STREAMOFF, including buffer-starvation recovery;
-   confirm that a buffer queued mid-frame is used for the *next* frame and that
-   the V4L2 sequence gap covers exactly the frames dropped.
-5. Run simultaneous open/stream attempts and a second process hammering
-   STREAMOFF.
-6. Unbind or unplug during active capture, with file descriptors still open;
-   verify clean teardown, then rebind/replug and stream again.
-7. Suspend and resume the system during active capture, and reset the device
-   with `usbreset` during active capture; in both cases `DQBUF` must return
-   `EIO`, the node must survive, and STREAMOFF/STREAMON must recover. Check
-   `dmesg` for "should not be sleeping" or altsetting warnings around the
-   resume.
-8. Repeat the lifecycle tests on debug builds with lockdep, preemption and the
-   applicable memory/locking diagnostics enabled; include slab/page allocation
-   fault injection for probe and STREAMON allocation paths.
-9. Runtime-test the latest linux-next build with and without SMP/preemption
-   where suitable test systems are available.
-10. Replace the "build-tested only" paragraph in the commit message with what
-    was actually run, and add a `Tested-by` line identifying the Ruycllo A8
-    hardware and the USB topology.
+| # | Gate | Result |
+|---|---|---|
+| 1 | Probe and node creation, no new kernel warnings | **Pass** — `dmesg` clean across every test below |
+| 2 | `v4l2-compliance -s -f -d /dev/videoN` | **Pass** — 58 passed, 0 failed; 8 warnings, all intentional sequence gaps |
+| 3 | MMAP, USERPTR, DMABUF and `read()` I/O | **Pass** — DMABUF via `--expbuf-device`: 59 passed, 0 failed |
+| 4 | Repeated STREAMON/STREAMOFF and buffer-starvation recovery | **Pass** — 30 cycles, 0 failures; after 500 ms starvation the sequence gap covers the missed frame periods and the next delivered frame is whole, not torn |
+| 5 | Simultaneous open/stream and a second process hammering STREAMOFF | **Pass** — 3000/3000 `STREAMOFF` and `REQBUFS` attempts got `EBUSY`; nothing leaked through |
+| 6 | Unbind during active capture with fds open, then rebind | **Pass** — `DQBUF` → `EIO`, then `ENODEV`; no oops, WARN or leak; node returns and streams on rebind; `rmmod`/`insmod` cycles clean |
+| 7 | Suspend/resume and USB reset during active capture | **Pass** — both give `DQBUF` → `EIO`, the node survives, and STREAMOFF/STREAMON recover a full frame; no "should not be sleeping" and no altsetting warnings |
+| 8 | Debug builds: lockdep, KASAN, fault injection | **Not run** — the stock Fedora kernel on this host has `PROVE_LOCKING`, `DEBUG_ATOMIC_SLEEP`, `KASAN` and `FAULT_INJECTION` all unset. Needs a debug kernel. |
+| 9 | linux-next runtime, with and without SMP/preemption | **Not run** — no suitable second test system available |
+
+Gates 1–7 pass on the revision in this repository. Gates 8 and 9 remain open and
+are the reason the patch is not yet ready to mail.
+
+One driver defect was found and fixed by this testing: the payload-header length
+was validated only as `2 <= bHeaderLength <= packet length`, so a payload byte
+misread as a header was accepted as a length to skip, silently shifting the rest
+of the frame. The device always emits a 12-byte header, and the driver now
+requires exactly that. The header-alignment assumption itself was re-confirmed
+in the same run: byte 512 was a valid header length in all 133475 transfers
+longer than 512 bytes.
+
+Before sending, also:
+
+10. Replace the "build-tested only" paragraph in the commit message with gates
+    1–7 above, and add a `Tested-by` line identifying the Ruycllo A8 hardware
+    and the USB topology.
 
 ## Submission procedure
 
@@ -135,7 +151,9 @@ the following on the supported `3456:4321` device:
    and repeat the checks above.
 2. After reviewing the code personally, certify the DCO:
    `git commit --amend -s`. Keep the `Assisted-by:` tag; it must stay above
-   the `Signed-off-by:` line.
+   the `Signed-off-by:` line. Note that `scripts/checkpatch.pl` mis-parses a
+   patch given by a relative path under a directory named `upstream/`; pass an
+   absolute path or feed it on stdin.
 3. Regenerate the patch with `git format-patch -1 --no-signature`.
 4. Run `scripts/get_maintainer.pl` on the regenerated patch. At this baseline it
    selects Mauro Carvalho Chehab, the driver maintainer, `linux-media` and
