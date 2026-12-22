@@ -22,20 +22,23 @@
  *    payload header, whose flag bits are the UVC_STREAM_* values from
  *    <linux/usb/video.h>:
  *
- *        byte 0      bHeaderLength, 12 in practice
+ *        byte 0      bHeaderLength, always 12
  *        byte 1      bmHeaderInfo: FID, EOF, PTS, SCR, ERR, EOH
  *        byte 2..5   PTS
  *        byte 6..11  SCR
  *
- *    A full packet therefore carries 500 payload bytes; the last packet of a
- *    transfer is usually short.  The frame ID toggles between frames and EOF
- *    marks the final packet of a frame.  Stripping one header per transfer
- *    instead of one per packet yields a subtly sheared image.
+ *    The device ends almost every logical packet with a short USB packet, so
+ *    a transfer usually carries one packet and its payload varies widely;
+ *    the 500 bytes that fill a 512-byte packet are the exception.  The frame
+ *    ID toggles between frames and EOF marks the final packet of a frame.
+ *    Stripping one header per transfer instead of one per packet yields a
+ *    subtly sheared image.
  *
- *  - A frame is always exactly 405000 payload bytes: 450x450 pixels, packed
+ *  - A complete frame is exactly 405000 payload bytes: 450x450 pixels, packed
  *    YUYV 4:2:2, 900 bytes per line.  The geometry was recovered by
- *    autocorrelation of the payload stream and confirmed visually; the
- *    sensor emits full-range YCbCr.
+ *    autocorrelation of the payload stream and confirmed visually against a
+ *    colour target; the sensor emits full-range YCbCr, luma first.  A small
+ *    share of frames arrive short or flagged in error and are dropped.
  *
  *  - The frame rate, roughly 20 to 27 fps, follows the sensor's automatic
  *    exposure and cannot be selected by the host, so no frame interval
@@ -103,11 +106,13 @@
 
 /*
  * Transport: logical packets are aligned to the 512-byte high-speed bulk
- * packet size and a payload header shorter than two bytes cannot carry the
- * flags this driver depends on.
+ * packet size.  Every payload header the device emits is exactly 12 bytes:
+ * the length and flag bytes followed by the PTS and SCR fields.  Any other
+ * value is payload misread as a header, so it poisons the frame instead of
+ * being taken as a length to skip.
  */
 #define PIPECAM_PKT_SIZE	512
-#define PIPECAM_HDR_MIN		2
+#define PIPECAM_HDR_LEN		12
 
 /*
  * URB pool: each transfer spans PIPECAM_PKTS_PER_URB packets.  A short packet
@@ -345,8 +350,7 @@ static bool pipecam_process(struct pipecam *dev, const u8 *data,
 		u8 hlen = pkt[0];
 		u8 info;
 
-		/* Also covers a packet too short to hold the flags byte. */
-		if (hlen < PIPECAM_HDR_MIN || hlen > plen) {
+		if (plen < PIPECAM_HDR_LEN || hlen != PIPECAM_HDR_LEN) {
 			dev->frame_bad = true;
 			continue;
 		}

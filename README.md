@@ -6,10 +6,12 @@ binds it and it is invisible as a webcam on a stock system.
 
 * **Format:** 450×450, `YUYV` (YUV 4:2:2), full-range
 * **Frame rate:** ~20–27 fps, sensor-controlled (see [Frame rate](#frame-rate))
-* **Hardware baseline:** `v4l2-compliance` 57/57, 0 failures, 0 warnings
+* **Hardware baseline:** `v4l2-compliance` 58/58, 0 failures (59/59 with
+  DMABUF import); see [Verification performed](#verification-performed)
 * **Developed and tested on:** Fedora 43, kernel 7.1.7; the current revision is
-  build-verified out of tree on 7.3.9, the previous one also on 7.1.13 and on
-  the media-tree `next` branch (7.3.0-rc1)
+  build-verified out of tree on 7.3.9. The revision before the 2026-12-22
+  simplification was hardware-verified on 7.1.13 against the physical camera on
+  2026-09-18; the current one has not run on the camera yet
 
 For Linux mainline submission status, reproduced checks, and the remaining
 hardware gate, see [UPSTREAM.md](UPSTREAM.md).
@@ -99,10 +101,11 @@ suffice — all variants are packed YUYV, so the framing logic is unchanged.
 | Interface 0 | class `0xFF`, subclass `0xF0`, string **"iAP Interface"** |
 | Interface 1 | class `0xFF`, subclass `0xF0`, string **"com.linkback.protocol"** |
 
-Both interfaces are vendor-specific and use interface protocol `1`. The device
-is built as an **Apple MFi accessory**: interface 0 is the iAP (iPod Accessory
-Protocol) channel, and interface 1 carries the External Accessory protocol
-`com.linkback.protocol`.
+Both interfaces are vendor-specific. Interface 0 uses interface protocol `0`
+and interface 1 uses protocol `1`, which is what the driver matches on. The
+device is built as an **Apple MFi accessory**: interface 0 is the iAP (iPod
+Accessory Protocol) channel, and interface 1 carries the External Accessory
+protocol `com.linkback.protocol`.
 
 `wTotalLength` is `0x57` (87 bytes) — *exactly* the standard descriptors with
 nothing left over, so the device carries **no UVC class descriptors at all**.
@@ -153,17 +156,26 @@ between frames) and `0x8E`/`0x8F` on the last packet of a frame.
 
 **Packets are aligned to 512-byte boundaries within a bulk transfer.** This is
 the single detail that matters most for a reimplementation: a new header begins
-at every 512-byte offset inside the URB buffer, *not* once per transfer. In a
-measurement of 20000 transfers, byte 512 of every one of the 8895 transfers
-longer than 512 bytes was `0x0C` — a header length. A driver that strips 12
-bytes once per transfer produces a subtly **sheared** image that still looks
+at every 512-byte offset inside the URB buffer, *not* once per transfer. Over a
+2000-frame capture on 2026-09-18, byte 512 was a valid header length in all
+133475 transfers longer than 512 bytes, without exception. A driver that strips
+12 bytes once per transfer produces a subtly **sheared** image that still looks
 almost right.
 
-Packet payloads are therefore **not** uniform: a full 512-byte USB packet
-carries 500 bytes of payload, but each transfer ends in a short packet carrying
-less. Measured over 138950 packets, 50.3% carried exactly 500 bytes and the rest
-were shorter. A frame is **~1040 packets** (1037–1046 observed), always totalling
-**exactly 405000 payload bytes**.
+In practice the device ends nearly every logical packet with a short USB packet,
+so a bulk transfer usually carries **one** packet: the same capture saw 3784383
+packets across 3648800 transfers, and no transfer ever filled the 32 KiB URB
+buffer. Packet payloads are far from uniform — the 500 bytes that fill a
+512-byte packet are the *exception*, not the rule:
+
+| Measured over 3784383 packets | |
+|---|---|
+| Mean payload | **217 bytes** |
+| Carrying exactly 500 bytes | **3.6%** |
+| Packets per frame | **~1860** |
+
+A complete frame always totals **exactly 405000 payload bytes**; the driver
+delivers only frames that do.
 
 ### Frame geometry and pixel format
 
@@ -190,6 +202,21 @@ timestamp, which preserves the exposure-driven cadence for consumers.
 
 Bus throughput scales with the rate — roughly 8.4 MB/s at 20 fps and 11.2 MB/s
 at 27 fps.
+
+### Dropped frames
+
+**A small share of frames never arrives intact, and this is the device, not the
+driver.** Over a 2000-frame capture with 32 buffers and an idle consumer, 32 of
+2032 frame boundaries (1.6%) were rejected: the camera either flagged a packet
+with the payload-header `ERR` bit or emitted a header byte that is not the
+12-byte length the protocol always uses. In the same run there were **zero** USB
+transfer errors and **zero** frames lost for want of a buffer.
+
+The driver never delivers such a frame. It consumes a V4L2 sequence number for
+it instead, so `v4l2_buffer.sequence` gaps tell userspace exactly how many
+frames are missing. Consumers that check sequence continuity will see those
+gaps, and `v4l2-compliance` reports each one as a warning (see
+[Verification performed](#verification-performed)).
 
 ## Build and install
 
@@ -329,36 +356,48 @@ USB reset, `post_reset` selects the idle altsetting itself.
 
 ## Verification performed
 
-The hardware results below are the established baseline from before the
-interval-UAPI, suspend/reset and startup-race hardening, before the
-2026-09-14 restructuring of the frame assembler, the PM callbacks and the
-coding style, and before the 2026-12-22 simplification of the stream state,
-disconnect and URB completion. They remain regression targets and must be rerun on the physical
-camera; the wire format did not change, while malformed-frame rejection became
-stricter and a buffer that becomes available in the middle of a frame now waits
-for the next frame instead of receiving a torn one.
+All results below were measured on **2026-09-18** against the physical Ruycllo A8
+on Fedora 43, kernel 7.1.13, with `v4l-utils` 1.32.0, on revision `6a389a9`.
+
+The driver has changed since: on 2026-12-22 the stream state, disconnect and URB
+completion were simplified, and streaming now starts without queued buffers.
+**These results therefore do not certify the current revision.** They are its
+regression targets and must be rerun on the camera. The wire format and the
+12-byte payload-header check are unchanged.
 
 | Test | Result |
 |---|---|
-| `v4l2-compliance -d /dev/videoN -s` | **57 passed, 0 failed, 0 warnings** |
-| `v4l2-compliance -d /dev/videoN -s --expbuf-device /dev/videoM` | **59 passed, including DMABUF import** |
-| DKMS 3.4 add/build/install in isolated trees | **clean** |
-| Live stream, 600 frames | **zero dropped** (V4L2 sequence contiguous; driver accounts for discarded frames) |
-| Forced 500 ms buffer starvation | **10 dropped frames exposed** as one V4L2 sequence gap |
-| Frame interval stability | <0.1 ms jitter at a given light level |
+| `v4l2-compliance -s -f -d /dev/videoN` | **58 passed, 0 failed**, 8 warnings (see below) |
+| `v4l2-compliance -s -d /dev/videoN --expbuf-device /dev/videoM` | **59 passed, 0 failed**, including DMABUF import |
+| I/O methods | MMAP, USERPTR, DMABUF and `read()` all stream |
+| Live stream, 2000 frames, 32 buffers | 32 of 2032 frames (1.6%) rejected as malformed; **0 lost for want of a buffer**, **0 USB transfer errors** |
+| Frame sizing | every delivered frame exactly 405000 bytes |
 | Liveness | **no byte-identical consecutive frames** |
-| Frame sizing | every frame exactly 405000 bytes |
-| Timestamp-derived rate | 26.987 fps measured from completed buffers |
-| `ffmpeg` frame retention | 135 frames in 5.00 s = no loss in the tested capture |
-| Concurrent access | second client correctly gets `EBUSY` |
-| Hot-unplug while streaming | clean `EIO`; no oops, WARN or leak |
-| fd held open across unplug, closed after | clean |
-| Rebind, and `rmmod`/`insmod` cycles | clean |
-| `checkpatch.pl` | 0 errors |
+| Timestamp-derived rate | 20.383 fps, matching 20.268 fps wall clock at the light level of the test |
+| Forced 500 ms buffer starvation | gap of 11 sequence numbers ≈ the 10.2 frame periods missed; **the next frame delivered is whole, not torn** |
+| `ffmpeg` frame retention | 103 frames in 5.01 s = no additional loss |
+| Concurrent access | 3000/3000 `REQBUFS` and `STREAMOFF` attempts from a second process correctly got `EBUSY` |
+| STREAMON/STREAMOFF × 30 | 0 failures |
+| USB reset during capture (`USBDEVFS_RESET`) | `DQBUF` → `EIO`; node survived; STREAMOFF/STREAMON recovered and delivered a full frame |
+| System suspend/resume during capture (`rtcwake -m mem`) | identical clean recovery; no "should not be sleeping" or altsetting warnings |
+| Unbind while streaming, fd still open | clean `EIO`, then `ENODEV`; no oops, WARN or leak; node returns on rebind |
+| Rebind, and `rmmod`/`insmod` cycles | clean; streams again afterwards |
+| `dmesg` across every test above | no driver warning of any kind |
+| `checkpatch.pl --strict -f` | 0 errors, 0 warnings (6 CamelCase checks on USB descriptor fields) |
 
-Image correctness was confirmed visually — a decoded frame is sharp and
-geometrically straight, with no shear, which independently validates the 900-byte
-stride and the per-512-byte header handling.
+**About the compliance warnings.** Every one is
+`got sequence number N, expected M`. They are the *intended* behaviour described
+under [Dropped frames](#dropped-frames): the driver consumes a sequence number
+for a frame the camera did not deliver intact, so userspace can see the gap.
+`v4l2-compliance` flags a non-contiguous sequence as a warning, never a failure.
+An earlier revision of this driver did not account for dropped frames and so
+produced no warnings; the gaps are information that was previously hidden.
+
+Image correctness was confirmed visually against a saturated colour target — a
+decoded frame is sharp and geometrically straight, with no shear, which
+independently validates the 900-byte stride and the per-512-byte header
+handling, and the colours are correct (see
+[Chroma component order](#chroma-component-order)).
 
 ## How this was determined
 
@@ -386,14 +425,23 @@ The ASCII-looking bytes `"23xx"` and `".00"` visible early in the stream are a
 red herring — they are PTS/SCR clock values inside the 12-byte header, not a
 version string.
 
+### Chroma component order
+
+**Confirmed `YUYV` on 2026-09-18.** This was previously an open question,
+because every scene captured during development was essentially neutral and
+U-vs-V order could not be distinguished. Pointing the camera at three saturated
+LEGO bricks — red, yellow and green, left to right — settles it: decoding the
+stream as `YUYV` reproduces those colours exactly, while `YVYU` renders them
+blue, cyan and olive. `ffmpeg`'s independent decode of `/dev/videoN` agrees.
+Chroma is centred on 128 with a measured span of 83..205, so the target was
+genuinely saturated rather than neutral.
+
 ## Limitations and unexplored areas
 
-* **Chroma component order is unconfirmed.** Luma/chroma *positions* are certain,
-  but every scene captured during development was essentially neutral (both
-  chroma channels within a few counts of 128), so U-vs-V order could not be
-  distinguished. If colours look swapped on a saturated target, change
-  `V4L2_PIX_FMT_YUYV` to `V4L2_PIX_FMT_YVYU` in `pipecam_enum_fmt()` and
-  `pipecam_fill_fmt()`.
+* **No transparent recovery from a malformed frame.** Roughly 1–2% of frames are
+  rejected because the camera flags a packet in error or emits a bad header byte.
+  They are counted in the V4L2 sequence but never delivered; the driver does not
+  attempt to reconstruct a partial frame.
 * **Resolution is fixed at 450×450.** The vendor app changes resolution and pixel
   clock through control transfers, but the request constants live in an
   obfuscated Dart AOT snapshot and were not recovered.
