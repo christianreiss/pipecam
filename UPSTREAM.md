@@ -4,16 +4,29 @@ This repository is prepared for submission to the Linux media subsystem as a
 standalone V4L2 USB driver. The generated one-patch series is in
 [`upstream/`](upstream/).
 
-Status as of 2026-09-14: the source and submission artifacts pass every
-hardware-independent gate listed below. Two things remain before the patch can
-be mailed, both of which only the human submitter can do:
+Status as of 2026-12-22: the driver was simplified after a review (three
+stream states instead of five, no private "present" flag, one lock round trip
+per URB completion, one format handler) and now starts streaming without
+queued buffers. The out-of-tree gates were rerun on this revision and pass;
+see [Rerun on 2026-12-22](#rerun-on-2026-12-22). The in-tree gates in the
+table below date from 2026-09-14, cover the previous revision (`c848dcd`) and
+have to be repeated when the patch is rebased (submission step 1). Two more
+things remain before the patch can be mailed, both of which only the human
+submitter can do:
 
 1. the mandatory hardware re-test of this exact revision (see below), and
 2. the `Signed-off-by` line. Per
    [`Documentation/process/coding-assistants.rst`](https://docs.kernel.org/process/coding-assistants.html)
    an AI assistant must never add one, so the generated patch deliberately
    carries none; `checkpatch.pl` reports exactly that one error. The commit
-   does carry the required `Assisted-by: LLM sparse smatch coccinelle` tag.
+   carries an `Assisted-by: LLM sparse smatch coccinelle` line as disclosure.
+   Mainline as of 2026-12-22 no longer defines that tag:
+   `coding-assistants.rst` defers to
+   [`Documentation/process/generated-content.rst`](https://docs.kernel.org/process/generated-content.html),
+   which asks for the same transparency in prose in the changelog: which
+   tools were used, which portions of the content they affected, and how
+   the result was tested. Write that paragraph into the final commit
+   message.
 
 ## Target and design
 
@@ -55,8 +68,8 @@ out-of-tree build adds only `pipecam-compat.h` (force-included by the
 
 ## Verified gates
 
-All checks below were run on 2026-09-14 against the revision in this
-repository. "In tree" means the patch applied to the media `next` commit above
+All checks below were run on 2026-09-14 against the revision of that date
+(`c848dcd`). "In tree" means the patch applied to the media `next` commit above
 and built from `drivers/media/usb/pipecam/`; "out of tree" means the DKMS
 `Makefile` against the Fedora 43 `kernel-devel` headers.
 
@@ -96,10 +109,33 @@ source trees.
 Not run this time: KASAN, fault-injection and runtime lockdep validation, which
 all need the device attached.
 
+### Rerun on 2026-12-22
+
+These were repeated on the current revision, out of tree against the Fedora 45
+`kernel-devel` headers for 7.3.9-300.fc45 (GCC 16.2.1). No media tree was
+available, so every "in tree" row above is open for this revision, as are
+`kernel-doc` (not shipped in `kernel-devel`), Coccinelle, Clang, the 32-bit and
+big-endian builds, the older Fedora kernels and the DKMS cycle.
+
+| Gate | Result |
+|---|---|
+| Out of tree, GCC `W=1` | Pass |
+| Out of tree, Sparse 0.6.5-rc1 (Fedora package), `C=2 CF=-D__CHECK_ENDIAN__ W=1` | Pass |
+| Out of tree, Smatch 1.75 (Fedora package), `C=2 -p=kernel W=1` | Pass |
+| `checkpatch.pl --strict -f` on `pipecam.c` and `pipecam-compat.h` | 0 errors, 0 warnings (CamelCase checks on USB descriptor fields only) |
+| `checkpatch.pl --strict --max-line-length=80` on the patch, read from stdin | 0 warnings; 1 error: the intentionally absent `Signed-off-by` |
+| Patch hunk against `pipecam.c` | Byte-identical; `git apply --numstat` parses the patch |
+| Differential userspace harness, old vs new URB completion path (clean stream plus 8 fuzzed runs, 509464 operations, ASan/UBSan) | Identical buffers, sequence numbers and state; a planted bug is caught in every run |
+
+`checkpatch.pl` switches to file mode when it is handed a patch that is
+tracked in a git repository, and then reports two bogus whitespace errors on
+this one; feed it the patch on stdin.
+
 ## Mandatory hardware gate before sending
 
 The camera was not attached during this audit, and the driver was restructured
-on 2026-09-14 (frame assembler, PM callbacks, coding style). The earlier
+on 2026-09-14 (frame assembler, PM callbacks, coding style) and simplified on
+2026-12-22 (stream state, disconnect, URB completion, buffer minimum). The earlier
 hardware results in `README.md` therefore do not certify this revision. Do not
 mail the patch until the exact integrated media-tree build has passed all of
 the following on the supported `3456:4321` device:
@@ -125,7 +161,12 @@ the following on the supported `3456:4321` device:
    fault injection for probe and STREAMON allocation paths.
 9. Runtime-test the latest linux-next build with and without SMP/preemption
    where suitable test systems are available.
-10. Replace the "build-tested only" paragraph in the commit message with what
+10. Issue STREAMON with no buffer and with a single buffer queued: the stream
+    must start, and frames without a buffer must show up as a sequence gap.
+11. Confirm that `dmesg` shows no "clear_halt failed" warning on STREAMON.
+12. Capture a saturated red or blue target and check the colours: the chroma
+    order (YUYV versus YVYU) is still unconfirmed and becomes UAPI once merged.
+13. Replace the "build-tested only" paragraph in the commit message with what
     was actually run, and add a `Tested-by` line identifying the Ruycllo A8
     hardware and the USB topology.
 
@@ -134,8 +175,8 @@ the following on the supported `3456:4321` device:
 1. Rebase the integration commit onto the latest media-committers `next` tree
    and repeat the checks above.
 2. After reviewing the code personally, certify the DCO:
-   `git commit --amend -s`. Keep the `Assisted-by:` tag; it must stay above
-   the `Signed-off-by:` line.
+   `git commit --amend -s`. Keep the tool disclosure described above; a
+   trailer such as `Assisted-by:` must stay above the `Signed-off-by:` line.
 3. Regenerate the patch with `git format-patch -1 --no-signature`.
 4. Run `scripts/get_maintainer.pl` on the regenerated patch. At this baseline it
    selects Mauro Carvalho Chehab, the driver maintainer, `linux-media` and
@@ -152,6 +193,7 @@ Primary upstream requirements used for this audit:
 - [Linux kernel patch submission checklist](https://docs.kernel.org/process/submit-checklist.html)
 - [Submitting patches](https://docs.kernel.org/process/submitting-patches.html)
 - [AI coding assistants](https://docs.kernel.org/process/coding-assistants.html)
+- [Kernel guidelines for tool-generated content](https://docs.kernel.org/process/generated-content.html)
 - [Linux media maintainer profile](https://docs.kernel.org/driver-api/media/maintainer-entry-profile.html)
 - [Kernel licensing rules](https://docs.kernel.org/process/license-rules.html)
 - [Sparse](https://sparse.docs.kernel.org/en/latest/)

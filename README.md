@@ -8,7 +8,8 @@ binds it and it is invisible as a webcam on a stock system.
 * **Frame rate:** ~20–27 fps, sensor-controlled (see [Frame rate](#frame-rate))
 * **Hardware baseline:** `v4l2-compliance` 57/57, 0 failures, 0 warnings
 * **Developed and tested on:** Fedora 43, kernel 7.1.7; the current revision is
-  build-verified on 7.1.13 and on the media-tree `next` branch (7.3.0-rc1)
+  build-verified out of tree on 7.3.9, the previous one also on 7.1.13 and on
+  the media-tree `next` branch (7.3.0-rc1)
 
 For Linux mainline submission status, reproduced checks, and the remaining
 hardware gate, see [UPSTREAM.md](UPSTREAM.md).
@@ -329,9 +330,10 @@ USB reset, `post_reset` selects the idle altsetting itself.
 ## Verification performed
 
 The hardware results below are the established baseline from before the
-interval-UAPI, suspend/reset and startup-race hardening and before the
+interval-UAPI, suspend/reset and startup-race hardening, before the
 2026-09-14 restructuring of the frame assembler, the PM callbacks and the
-coding style. They remain regression targets and must be rerun on the physical
+coding style, and before the 2026-12-22 simplification of the stream state,
+disconnect and URB completion. They remain regression targets and must be rerun on the physical
 camera; the wire format did not change, while malformed-frame rejection became
 stricter and a buffer that becomes available in the middle of a frame now waits
 for the next frame instead of receiving a torn one.

@@ -970,8 +970,12 @@ static int pipecam_probe(struct usb_interface *intf,
 	q->ops			= &pipecam_vb2_ops;
 	q->mem_ops		= &vb2_vmalloc_memops;
 	q->timestamp_flags	= V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-	/* One buffer being filled while userspace holds another. */
-	q->min_queued_buffers	= 2;
+	/*
+	 * One buffer being filled while userspace holds another.  Streaming
+	 * itself needs none queued: a frame without a buffer is counted and
+	 * dropped.
+	 */
+	q->min_reqbufs_allocation = 2;
 	q->lock			= &dev->lock;
 	ret = vb2_queue_init(q);
 	if (ret) {
