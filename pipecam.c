@@ -132,27 +132,23 @@ struct pipecam_buf {
 
 /**
  * enum pipecam_stream_state - life cycle of the URB pool
- * @PIPECAM_STOPPED: no URB is in flight
+ * @PIPECAM_IDLE: completions do nothing and resubmit nothing.  The stream
+ *	was never started, has been stopped or has failed; after a failure the
+ *	queue stays in error until STREAMOFF
  * @PIPECAM_STARTING: start_streaming() is submitting the pool; completions
  *	resubmit their URB but deliver no data yet, so that a failure during
  *	submission is reported as a failed STREAMON rather than as a broken
  *	stream
  * @PIPECAM_RUNNING: completions assemble frames and resubmit
- * @PIPECAM_STOPPING: the pool is being killed; completions do nothing
- * @PIPECAM_FAILED: the endpoint or the device failed; completions do nothing
- *	and the queue stays in error until STREAMOFF
  *
- * Protected by &pipecam.qlock.  Every transition except the one into
- * %PIPECAM_FAILED is made by the queue operations under &pipecam.lock.
- * %PIPECAM_FAILED is entered from URB completion, which holds only
- * &pipecam.qlock, and from suspend, reset and disconnect.
+ * Protected by &pipecam.qlock.  The queue operations make every transition
+ * under &pipecam.lock; URB completion, suspend and reset can only fail an
+ * active stream back to %PIPECAM_IDLE.
  */
 enum pipecam_stream_state {
-	PIPECAM_STOPPED,
+	PIPECAM_IDLE,
 	PIPECAM_STARTING,
 	PIPECAM_RUNNING,
-	PIPECAM_STOPPING,
-	PIPECAM_FAILED,
 };
 
 /**
@@ -167,8 +163,6 @@ enum pipecam_stream_state {
  *	sleeps under it
  * @udev: USB device, referenced for the lifetime of this structure
  * @intf: bound interface, referenced because completions log through it
- * @present: cleared by disconnect() so that no further USB request is made;
- *	accessed under @lock
  * @pipe: receive pipe of the bulk IN endpoint
  * @urb: transfer pool, allocated at probe time and kept until release
  * @urb_errors: consecutive failed transfers; reset by every good completion
@@ -194,7 +188,6 @@ struct pipecam {
 
 	struct usb_device	*udev;
 	struct usb_interface	*intf;
-	bool			present;
 	unsigned int		pipe;
 	struct urb		*urb[PIPECAM_NURBS];
 
@@ -326,36 +319,38 @@ static void pipecam_frame_end(struct pipecam *dev)
 }
 
 /*
- * Walk one completed transfer.  Each logical packet at a 512-byte offset
- * carries its own payload header; a header that does not fit its packet
- * poisons the frame rather than triggering a blind resynchronisation.
+ * Walk one cleanly completed transfer.  Each logical packet at a 512-byte
+ * offset carries its own payload header; a header that does not fit its
+ * packet poisons the frame rather than triggering a blind resynchronisation.
+ * Returns false if the stream is no longer active and the URB must not be
+ * resubmitted.
  */
-static void pipecam_process(struct pipecam *dev, const u8 *data,
+static bool pipecam_process(struct pipecam *dev, const u8 *data,
 			    unsigned int len)
 {
 	unsigned long flags;
 	unsigned int off;
+	bool active;
 
 	spin_lock_irqsave(&dev->qlock, flags);
+	active = dev->stream_state != PIPECAM_IDLE;
+	if (active)
+		dev->urb_errors = 0;
 	if (dev->stream_state != PIPECAM_RUNNING)
 		goto unlock;
 
 	for (off = 0; off < len; off += PIPECAM_PKT_SIZE) {
 		const u8 *pkt = data + off;
 		unsigned int plen = min(PIPECAM_PKT_SIZE, len - off);
-		u8 hlen, info;
+		u8 hlen = pkt[0];
+		u8 info;
 
-		if (plen < PIPECAM_HDR_MIN) {
-			dev->frame_bad = true;
-			break;
-		}
-
-		hlen = pkt[0];
-		info = pkt[1];
+		/* Also covers a packet too short to hold the flags byte. */
 		if (hlen < PIPECAM_HDR_MIN || hlen > plen) {
 			dev->frame_bad = true;
 			continue;
 		}
+		info = pkt[1];
 
 		if (dev->fid_valid && (info & UVC_STREAM_FID) != dev->cur_fid)
 			pipecam_frame_end(dev);
@@ -375,19 +370,12 @@ static void pipecam_process(struct pipecam *dev, const u8 *data,
 
 unlock:
 	spin_unlock_irqrestore(&dev->qlock, flags);
+	return active;
 }
 
 /* -------------------------------------------------------------------------
  * URB pool
  */
-
-static bool pipecam_stream_active(const struct pipecam *dev)
-{
-	lockdep_assert_held(&dev->qlock);
-
-	return dev->stream_state == PIPECAM_STARTING ||
-	       dev->stream_state == PIPECAM_RUNNING;
-}
 
 /*
  * Abort an active stream.  Once the stream is running, userspace is told
@@ -395,8 +383,8 @@ static bool pipecam_stream_active(const struct pipecam *dev)
  * STREAMOFF.  Before that, STREAMON itself fails.  Returns true if this call
  * is the one that failed the stream.
  *
- * Called from URB completion and, under dev->lock, from suspend, reset and
- * disconnect; it must not sleep.
+ * Called from URB completion and, under dev->lock, from suspend and reset;
+ * it must not sleep.
  */
 static bool pipecam_fail_stream(struct pipecam *dev)
 {
@@ -404,10 +392,9 @@ static bool pipecam_fail_stream(struct pipecam *dev)
 	bool first, notify;
 
 	spin_lock_irqsave(&dev->qlock, flags);
-	first = pipecam_stream_active(dev);
+	first = dev->stream_state != PIPECAM_IDLE;
 	notify = dev->stream_state == PIPECAM_RUNNING;
-	if (first)
-		dev->stream_state = PIPECAM_FAILED;
+	dev->stream_state = PIPECAM_IDLE;
 	spin_unlock_irqrestore(&dev->qlock, flags);
 
 	if (notify)
@@ -425,17 +412,19 @@ static bool pipecam_fail_stream(struct pipecam *dev)
 static bool pipecam_urb_error(struct pipecam *dev, int status)
 {
 	unsigned long flags;
-	bool active, fail, notify;
+	bool active, fail = false, notify;
 
 	spin_lock_irqsave(&dev->qlock, flags);
-	active = pipecam_stream_active(dev);
-	fail = active && (status == -EPIPE ||
-			  ++dev->urb_errors >= PIPECAM_MAX_URB_ERRORS);
-	notify = fail && dev->stream_state == PIPECAM_RUNNING;
-	if (active)
+	active = dev->stream_state != PIPECAM_IDLE;
+	if (active) {
 		dev->frame_bad = true;	/* this transfer's payload is lost */
+		dev->urb_errors++;
+		fail = status == -EPIPE ||
+		       dev->urb_errors >= PIPECAM_MAX_URB_ERRORS;
+	}
+	notify = fail && dev->stream_state == PIPECAM_RUNNING;
 	if (fail)
-		dev->stream_state = PIPECAM_FAILED;
+		dev->stream_state = PIPECAM_IDLE;
 	spin_unlock_irqrestore(&dev->qlock, flags);
 
 	if (!active)
@@ -459,29 +448,23 @@ static bool pipecam_urb_error(struct pipecam *dev, int status)
  * clean transfer is walked by pipecam_process(); an unlinked one belongs to
  * a pool that is being killed and must not be touched again; any other
  * status is judged by pipecam_urb_error().  Everything else ends in
- * resubmission, which is what keeps the pool circulating.  The state is
- * checked again right before that, because STREAMOFF or disconnect may have
- * begun killing the pool on another CPU in the meantime.
+ * resubmission, which is what keeps the pool circulating.
+ *
+ * The stream may be stopped on another CPU between the state check and the
+ * resubmission.  That needs no second check: usb_kill_urb() refuses the
+ * resubmission with -EPERM while it runs and waits for this handler, and a
+ * URB that slips in before its turn to be killed is killed when it comes.
  */
 static void pipecam_urb_complete(struct urb *urb)
 {
 	struct pipecam *dev = urb->context;
-	unsigned long flags;
-	bool active;
 	int ret;
 
 	switch (urb->status) {
 	case 0:
-		spin_lock_irqsave(&dev->qlock, flags);
-		active = pipecam_stream_active(dev);
-		if (active)
-			dev->urb_errors = 0;
-		spin_unlock_irqrestore(&dev->qlock, flags);
-		if (!active)
+		if (!pipecam_process(dev, urb->transfer_buffer,
+				     urb->actual_length))
 			return;
-		if (urb->actual_length)
-			pipecam_process(dev, urb->transfer_buffer,
-					urb->actual_length);
 		break;
 	case -ENOENT:
 	case -ECONNRESET:
@@ -493,12 +476,6 @@ static void pipecam_urb_complete(struct urb *urb)
 		break;
 	}
 
-	spin_lock_irqsave(&dev->qlock, flags);
-	active = pipecam_stream_active(dev);
-	spin_unlock_irqrestore(&dev->qlock, flags);
-	if (!active)
-		return;
-
 	/* -EPERM, -ENODEV, -ESHUTDOWN and -ENOENT are teardown races. */
 	ret = usb_submit_urb(urb, GFP_ATOMIC);
 	if (ret && ret != -EPERM && ret != -ENODEV && ret != -ESHUTDOWN &&
@@ -507,18 +484,16 @@ static void pipecam_urb_complete(struct urb *urb)
 			"URB resubmit failed: %d, stopping stream\n", ret);
 }
 
-/* Release the pool built by pipecam_alloc_urbs(); safe on a partial pool. */
+/*
+ * Release the pool built by pipecam_alloc_urbs(); safe on a partial pool.
+ * URB_FREE_BUFFER makes each URB take its transfer buffer with it.
+ */
 static void pipecam_free_urbs(struct pipecam *dev)
 {
 	unsigned int i;
 
-	for (i = 0; i < PIPECAM_NURBS; i++) {
-		if (!dev->urb[i])
-			continue;
-		kfree(dev->urb[i]->transfer_buffer);
+	for (i = 0; i < PIPECAM_NURBS; i++)
 		usb_free_urb(dev->urb[i]);
-		dev->urb[i] = NULL;
-	}
 }
 
 /* Unlink every URB in the pool; sleeps until each completion has returned. */
@@ -532,7 +507,8 @@ static void pipecam_kill_urbs(struct pipecam *dev)
 
 /*
  * Build the pool once, at probe time.  STREAMON submits the same URBs that
- * STREAMOFF killed, so nothing here has to be repeated per stream.
+ * STREAMOFF killed, so nothing here has to be repeated per stream.  A
+ * partial pool is left for pipecam_release() to free.
  */
 static int pipecam_alloc_urbs(struct pipecam *dev)
 {
@@ -544,21 +520,18 @@ static int pipecam_alloc_urbs(struct pipecam *dev)
 
 		urb = usb_alloc_urb(0, GFP_KERNEL);
 		if (!urb)
-			goto err_free;
+			return -ENOMEM;
 		dev->urb[i] = urb;
 
 		buf = kmalloc(PIPECAM_URB_SIZE, GFP_KERNEL);
 		if (!buf)
-			goto err_free;
+			return -ENOMEM;
 
 		usb_fill_bulk_urb(urb, dev->udev, dev->pipe, buf,
 				  PIPECAM_URB_SIZE, pipecam_urb_complete, dev);
+		urb->transfer_flags |= URB_FREE_BUFFER;
 	}
 	return 0;
-
-err_free:
-	pipecam_free_urbs(dev);
-	return -ENOMEM;
 }
 
 /* -------------------------------------------------------------------------
@@ -651,16 +624,22 @@ static void pipecam_set_stream_state(struct pipecam *dev,
  * delivers.  The state stays %PIPECAM_STARTING until the last URB is in:
  * completions that run meanwhile resubmit but discard their data, and one
  * of them may already have failed the stream, which is why the state is
- * rechecked after every submission.
+ * checked before it is advanced.
  */
 static int pipecam_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct pipecam *dev = vb2_get_drv_priv(q);
 	unsigned long flags;
-	unsigned int i, submitted = 0;
+	unsigned int i;
 	int ret;
 
-	if (!dev->present) {
+	/*
+	 * read() and poll() start streaming implicitly and check for an
+	 * unregistered node before they take the queue lock, not under it, so
+	 * one of them can get here after disconnect has released the queue.
+	 * The interface is no longer this driver's to touch then.
+	 */
+	if (!video_is_registered(&dev->vdev)) {
 		pipecam_return_buffers(dev, VB2_BUF_STATE_QUEUED);
 		return -ENODEV;
 	}
@@ -682,7 +661,7 @@ static int pipecam_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret) {
 		dev_err(&dev->intf->dev, "set_interface(alt %d) failed: %d\n",
 			PIPECAM_ALT_STREAM, ret);
-		goto err_stopped;
+		goto err_stop;
 	}
 
 	/*
@@ -699,19 +678,11 @@ static int pipecam_start_streaming(struct vb2_queue *q, unsigned int count)
 		if (ret) {
 			dev_err(&dev->intf->dev, "URB %u submit failed: %d\n",
 				i, ret);
-			goto err_kill;
+			goto err_stop;
 		}
-		submitted++;
-
-		/* A completion may already have failed the stream. */
-		spin_lock_irqsave(&dev->qlock, flags);
-		if (dev->stream_state == PIPECAM_FAILED)
-			ret = -EIO;
-		spin_unlock_irqrestore(&dev->qlock, flags);
-		if (ret)
-			goto err_kill;
 	}
 
+	/* A completion may already have failed the stream. */
 	spin_lock_irqsave(&dev->qlock, flags);
 	if (dev->stream_state == PIPECAM_STARTING)
 		dev->stream_state = PIPECAM_RUNNING;
@@ -721,33 +692,28 @@ static int pipecam_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (!ret)
 		return 0;
 
-err_kill:
-	pipecam_set_stream_state(dev, PIPECAM_STOPPING);
-	for (i = 0; i < submitted; i++)
-		usb_kill_urb(dev->urb[i]);
+err_stop:
+	/* Killing a URB that was never submitted is a no-op. */
+	pipecam_set_stream_state(dev, PIPECAM_IDLE);
+	pipecam_kill_urbs(dev);
 	pipecam_set_idle(dev);
-err_stopped:
-	pipecam_set_stream_state(dev, PIPECAM_STOPPED);
 	pipecam_return_buffers(dev, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
 
+/*
+ * Also runs from disconnect, through vb2_video_unregister_device().  The
+ * idle request then fails quietly on a device that is gone and is merely
+ * redundant on an unbind, where usbcore reclaims the interface anyway.
+ */
 static void pipecam_stop_streaming(struct vb2_queue *q)
 {
 	struct pipecam *dev = vb2_get_drv_priv(q);
 
-	pipecam_set_stream_state(dev, PIPECAM_STOPPING);
+	pipecam_set_stream_state(dev, PIPECAM_IDLE);
 	pipecam_kill_urbs(dev);
-
-	/*
-	 * Skip the request when tearing down from disconnect: the device is
-	 * gone, or usbcore reclaims the interface right after unbind anyway.
-	 */
-	if (dev->present)
-		pipecam_set_idle(dev);
-
+	pipecam_set_idle(dev);
 	pipecam_return_buffers(dev, VB2_BUF_STATE_ERROR);
-	pipecam_set_stream_state(dev, PIPECAM_STOPPED);
 }
 
 static const struct vb2_ops pipecam_vb2_ops = {
@@ -784,11 +750,13 @@ static int pipecam_enum_fmt(struct file *file, void *priv,
 }
 
 /*
+ * G_FMT, TRY_FMT and S_FMT alike: the device has exactly one mode, so there
+ * is nothing to negotiate and nothing a busy queue could be protected from.
  * Every field is written: a TRY_FMT or S_FMT reply would otherwise echo
  * caller-supplied values back, and V4L2_PIX_FMT_FLAG_SET_CSC in particular
  * is not supported.
  */
-static void pipecam_fill_fmt(struct v4l2_format *f)
+static int pipecam_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct v4l2_pix_format *p = &f->fmt.pix;
 
@@ -804,30 +772,6 @@ static void pipecam_fill_fmt(struct v4l2_format *f)
 	p->quantization	= V4L2_QUANTIZATION_FULL_RANGE;
 	p->xfer_func	= V4L2_XFER_FUNC_SRGB;
 	p->flags	= 0;
-}
-
-static int pipecam_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
-{
-	pipecam_fill_fmt(f);
-	return 0;
-}
-
-/* The device has exactly one mode, so TRY_FMT simply reports it. */
-static int pipecam_try_fmt(struct file *file, void *priv,
-			   struct v4l2_format *f)
-{
-	pipecam_fill_fmt(f);
-	return 0;
-}
-
-static int pipecam_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
-{
-	struct pipecam *dev = video_drvdata(file);
-
-	if (vb2_is_busy(&dev->queue))
-		return -EBUSY;
-
-	pipecam_fill_fmt(f);
 	return 0;
 }
 
@@ -868,9 +812,9 @@ static int pipecam_s_input(struct file *file, void *priv, unsigned int i)
 static const struct v4l2_ioctl_ops pipecam_ioctl_ops = {
 	.vidioc_querycap		= pipecam_querycap,
 	.vidioc_enum_fmt_vid_cap	= pipecam_enum_fmt,
-	.vidioc_g_fmt_vid_cap		= pipecam_g_fmt,
-	.vidioc_s_fmt_vid_cap		= pipecam_s_fmt,
-	.vidioc_try_fmt_vid_cap		= pipecam_try_fmt,
+	.vidioc_g_fmt_vid_cap		= pipecam_fmt,
+	.vidioc_s_fmt_vid_cap		= pipecam_fmt,
+	.vidioc_try_fmt_vid_cap		= pipecam_fmt,
 	.vidioc_enum_framesizes		= pipecam_enum_framesizes,
 	.vidioc_enum_input		= pipecam_enum_input,
 	.vidioc_g_input			= pipecam_g_input,
@@ -995,7 +939,6 @@ static int pipecam_probe(struct usb_interface *intf,
 
 	dev->udev = usb_get_dev(udev);
 	dev->intf = usb_get_intf(intf);
-	dev->present = true;
 	dev->pipe = usb_rcvbulkpipe(udev,
 				    PIPECAM_EP_IN & USB_ENDPOINT_NUMBER_MASK);
 	mutex_init(&dev->lock);
@@ -1081,12 +1024,12 @@ err_free:
 }
 
 /*
- * System sleep, USB reset and disconnect all interrupt an active capture.
- * The stream is failed rather than resumed: the node and any open file
- * handles survive, userspace sees -EIO and recovers with STREAMOFF and
- * STREAMON, and STREAMOFF is also what restores the idle altsetting.
- * Nothing here talks to the device, which keeps this safe both on a device
- * that is being removed and inside a system sleep transition.
+ * System sleep and USB reset both interrupt an active capture.  The stream
+ * is failed rather than resumed: the node and any open file handles
+ * survive, userspace sees -EIO and recovers with STREAMOFF and STREAMON,
+ * and STREAMOFF is also what restores the idle altsetting.  Nothing here
+ * talks to the device, which keeps this safe inside a system sleep
+ * transition.
  */
 static void pipecam_interrupt_capture(struct pipecam *dev)
 {
@@ -1134,33 +1077,25 @@ static int pipecam_post_reset(struct usb_interface *intf)
 {
 	struct pipecam *dev = usb_get_intfdata(intf);
 
-	if (dev->present)
-		pipecam_set_idle(dev);
+	pipecam_set_idle(dev);
 	mutex_unlock(&dev->lock);
 	return 0;
 }
 
-/*
- * Fail the stream and unregister the node before releasing anything: once
- * @present is false and the node is gone, no ioctl reaches the device and
- * no URB can be submitted for it.
- */
 static void pipecam_disconnect(struct usb_interface *intf)
 {
 	struct pipecam *dev = usb_get_intfdata(intf);
 
 	usb_set_intfdata(intf, NULL);
 
-	mutex_lock(&dev->lock);
-	dev->present = false;
-	pipecam_fail_stream(dev);
+	/* Wake a reader blocked in DQBUF or read() with -EIO. */
 	vb2_queue_error(&dev->queue);
-	mutex_unlock(&dev->lock);
 
 	/*
-	 * Stop streaming now rather than at the last close: no URB may
-	 * complete after disconnect returns and usbcore reclaims the
-	 * endpoints.
+	 * Unregister the node, then stop streaming under the queue lock, now
+	 * rather than at the last close: no ioctl gets past an unregistered
+	 * node, and no URB may complete after disconnect returns and usbcore
+	 * reclaims the endpoints.
 	 */
 	vb2_video_unregister_device(&dev->vdev);
 	v4l2_device_disconnect(&dev->v4l2_dev);

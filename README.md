@@ -129,10 +129,10 @@ There is **no vendor "start" command**. Selecting altsetting 1 starts the data
 flow; selecting altsetting 0 stops it, because that altsetting has no IN
 endpoint. That is the driver's entire streamon/streamoff mechanism.
 
-URB completions are gated by an explicit `STARTING`/`RUNNING`/`STOPPING` state.
+URB completions are gated by an explicit `IDLE`/`STARTING`/`RUNNING` state.
 During startup they may keep the USB queue full, but they cannot deliver frames
 until all 16 initial submissions have succeeded. A fatal completion during that
-window makes `STREAMON` fail and synchronously kills every submitted URB.
+window makes `STREAMON` fail and synchronously kills the whole URB pool.
 
 ### Payload framing
 
